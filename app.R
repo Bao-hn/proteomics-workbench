@@ -17,6 +17,7 @@ ui <- fluidPage(
         tabPanel("火山图",
           fileInput("diff_file", "差异结果表（CSV）", accept = ".csv"),
           helpText("log2FC 的正值表示 condition_A 相对 condition_B 升高。"),
+          uiOutput("mapping_ui"), tableOutput("mapping_preview"),
           uiOutput("volcano_controls"), textOutput("volcano_count"),
           plotly::plotlyOutput("volcano_plot"))
 
@@ -25,25 +26,83 @@ ui <- fluidPage(
   )
 )
 
+volcano_aliases <- list(
+  condition_A = c("condition_A", "treatment", "实验组"),
+  condition_B = c("condition_B", "control", "对照组"),
+  protein_id = c("protein_id", "Protein.IDs", "accession", "蛋白编号"),
+  log2FC = c("log2FC", "log2FoldChange", "logFC"),
+  p_value = c("p_value", "P.Value", "pval"),
+  padj = c("padj", "adj.P.Val", "FDR", "qvalue"),
+  gene_name = c("gene_name", "Gene.names", "symbol", "基因名"),
+  cell_line = c("cell_line", "细胞系")
+)
+
+suggest_column <- function(columns, aliases) {
+  normalize <- function(x) tolower(gsub("[ ._-]", "", x))
+  hits <- columns[normalize(columns) %in% normalize(aliases)]
+  if (length(hits) == 1L) hits else ""
+}
 server <- function(input, output, session) {
-  diff_data <- reactive({
+  raw_diff <- reactive({
     validate(need(input$diff_file, "请上传差异结果表。"))
     x <- tryCatch(read.csv(input$diff_file$datapath, check.names = FALSE,
                            colClasses = "character", fileEncoding = "UTF-8-BOM"),
                   error = function(e) NULL)
     validate(need(!is.null(x), "无法读取 CSV，请检查编码和分隔符。"))
+    validate(need(nrow(x) > 0L, "文件没有数据行。"),
+             need(all(nzchar(trimws(names(x)))) && !anyDuplicated(names(x)),
+                  "请修正空白或重复列名。"))
+    x
+  })
+
+  fields <- names(volcano_aliases)
+  output$mapping_ui <- renderUI({
+    cols <- names(raw_diff())
+    tagList(h4("核对列名"),
+            helpText("前四项必选，p_value 和 padj 至少选择一项。多项匹配时请手动选择。"),
+            fluidRow(lapply(fields, function(f) column(3,
+              selectInput(paste0("map_", f), f, choices = c("请选择" = "", cols),
+                          selected = suggest_column(cols, volcano_aliases[[f]]),
+                          selectize = FALSE)))),
+            actionButton("apply_mapping", "确认映射并绘图"))
+  })
+
+  selection <- reactive({
+    vapply(fields, function(f) {
+      value <- input[[paste0("map_", f)]]
+      if (is.null(value)) "" else value
+    }, character(1))
+  })
+
+  mapped_diff <- reactive({
+    x <- raw_diff()
+    mapping <- selection()
     required <- c("condition_A", "condition_B", "protein_id", "log2FC")
-    missing <- setdiff(required, names(x))
-    validate(need(!length(missing), paste("缺少列", paste(missing, collapse = ", "))),
-             need(!anyDuplicated(names(x)), "请修正重复列名。"),
-             need(any(c("p_value", "padj") %in% names(x)), "需要 p_value 或 padj 列。"),
-             need(nrow(x) > 0L, "文件没有数据行。"))
+    missing <- required[mapping[required] == ""]
+    validate(need(!length(missing), paste("请选择", paste(missing, collapse = ", "))),
+             need(any(nzchar(mapping[c("p_value", "padj")])), "请选择至少一种 P 值。"))
+    mapping <- mapping[nzchar(mapping)]
+    validate(need(!anyDuplicated(unname(mapping)), "同一列只能用于一个字段。"),
+             need(all(mapping %in% names(x)), "请核对新文件的列名。"))
+    x <- setNames(x[unname(mapping)], names(mapping))
     for (field in intersect(c("condition_A", "condition_B", "cell_line"), names(x))) {
       x[[field]] <- trimws(x[[field]])
       validate(need(all(!is.na(x[[field]]) & nzchar(x[[field]])),
                     paste(field, "含空值，请补全。")))
     }
     x
+  })
+
+  output$mapping_preview <- renderTable(head(mapped_diff(), 5), striped = TRUE)
+  confirmed <- reactiveVal(NULL)
+  signature <- reactive(list(file = input$diff_file$datapath, columns = selection()))
+  observeEvent(input$apply_mapping, {
+    req(mapped_diff())
+    confirmed(signature())
+  }, ignoreInit = TRUE)
+  diff_data <- reactive({
+    validate(need(identical(confirmed(), signature()), "请核对预览并确认列映射。"))
+    mapped_diff()
   })
 
   comparisons <- reactive({
@@ -167,5 +226,6 @@ server <- function(input, output, session) {
 }
 
 shinyApp(ui, server)
+
 
 
