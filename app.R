@@ -5,9 +5,9 @@ ui <- fluidPage(
   sidebarLayout(
     sidebarPanel(
       h3("上传实验数据"),
-      fileInput("proteins", "蛋白定量表（MaxQuant CSV）", accept = ".csv"),
+      fileInput("proteins", "蛋白定量表（定量宽表 CSV）", accept = ".csv"),
       fileInput("samples", "样本信息表（CSV）", accept = ".csv"),
-      uiOutput("sample_mapping_ui")
+      uiOutput("sample_mapping_ui"), uiOutput("quant_mapping_ui")
     ),
     mainPanel(
       
@@ -197,13 +197,67 @@ server <- function(input, output, session) {
                              logical(1))), "样本编号、分组或重复编号含空值，请核对。"))
     out
   })
+  raw_quant <- reactive({
+    req(input$proteins)
+    x <- tryCatch(read.csv(input$proteins$datapath, check.names = FALSE,
+                           colClasses = "character", fileEncoding = "UTF-8-BOM"),
+                  error = function(e) NULL)
+    validate(need(!is.null(x) && nrow(x) > 0, "请上传有数据行的定量 CSV。"),
+             need(!anyDuplicated(names(x)), "定量表含重复列名。"))
+    x
+  })
+
+  output$quant_mapping_ui <- renderUI({
+    cols <- names(raw_quant())
+    has_lfq <- any(grepl("^LFQ[ .]intensity[ .]", cols))
+    tagList(h4("定量表列名映射"),
+      selectInput("quant_id", "蛋白编号", c("请选择" = "", cols),
+                  selected = suggest_column(cols, volcano_aliases$protein_id),
+                  selectize = FALSE),
+      selectInput("quant_gene", "基因名", c("请选择" = "", cols),
+                  selected = suggest_column(cols, volcano_aliases$gene_name),
+                  selectize = FALSE),
+      selectInput("quant_mode", "强度列命名", c("MaxQuant LFQ 前缀" = "lfq",
+                  "样本编号" = "sample"), selected = if (has_lfq) "lfq" else "sample"),
+      tableOutput("quant_matches"))
+  })
+
+  quant_matches <- reactive({
+    cols <- names(raw_quant())
+    labels <- mapped_samples()$label
+    mode <- req(input$quant_mode)
+    prefix <- "^LFQ[ .]intensity[ .]"
+    selected <- if (mode == "lfq") grep(prefix, cols, value = TRUE) else cols[cols %in% labels]
+    ids <- if (mode == "lfq") sub(prefix, "", selected) else selected
+    missing <- setdiff(labels, ids)
+    extra <- setdiff(ids, labels)
+    validate(need(!length(missing), paste("未找到强度列：", paste(missing, collapse = ", "))),
+             need(!length(extra), paste("样本表缺少编号：", paste(extra, collapse = ", "))),
+             need(!anyDuplicated(ids), "强度列重复匹配同一样本。"))
+    data.frame(sample_id = ids, source_column = selected)
+  })
+  output$quant_matches <- renderTable(quant_matches())
   long_data <- reactive({
     validate(need(input$proteins, "请上传蛋白定量表。"))
     validate(need(input$samples, "请上传样本信息表。"))
     
     samples <- mapped_samples()
     tryCatch({
-      proteins <- read.csv(input$proteins$datapath, check.names = FALSE)
+      x <- raw_quant()
+      mapping <- quant_matches()
+      annotations <- c(input$quant_id, input$quant_gene)
+      validate(need(length(annotations) == 2L && all(annotations %in% names(x)) &&
+                    !anyDuplicated(annotations) && !any(annotations %in% mapping$source_column),
+                    "请选择独立的蛋白编号列和基因名列。"))
+      proteins <- setNames(x[annotations], c("Protein.IDs", "Gene.names"))
+      for (i in seq_len(nrow(mapping))) {
+        col <- mapping$source_column[i]
+        raw <- trimws(x[[col]])
+        value <- suppressWarnings(as.numeric(raw))
+        validate(need(all(is.na(raw) | raw == "" | is.finite(value)),
+                      paste("强度列含无效数值：", col)))
+        proteins[[paste0("LFQ.intensity.", mapping$sample_id[i])]] <- value
+      }
       reshape_maxquant(proteins, samples)
     }, error = function(e) {
       validate(need(FALSE, paste("请检查上传文件：", conditionMessage(e))))
@@ -268,6 +322,7 @@ server <- function(input, output, session) {
 }
 
 shinyApp(ui, server)
+
 
 
 
