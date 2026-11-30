@@ -9,7 +9,7 @@ ui <- fluidPage(
                    choices = c("宽表＋样本信息表" = "wide", "标准长表" = "long")),
       conditionalPanel("input.quant_format == 'long'",
         fileInput("long_file", "蛋白丰度长表（CSV）", accept = ".csv"),
-        helpText("可直接上传本平台导出的 protein_abundance_long.csv。")),
+        uiOutput("long_mapping_ui")),
       conditionalPanel("input.quant_format == 'wide'",
       fileInput("proteins", "蛋白定量表（定量宽表 CSV）", accept = ".csv"),
       fileInput("samples", "样本信息表（CSV）", accept = ".csv"),
@@ -20,7 +20,12 @@ ui <- fluidPage(
       tabsetPanel(
         tabPanel("样本质控", uiOutput("export_actions"), tableOutput("sample_qc")),
         tabPanel("基因丰度", selectizeInput("gene", "搜索基因", choices = NULL),
-                 uiOutput("group_ui"), plotOutput("abundance"), tableOutput("values")),
+                 uiOutput("group_ui"),
+                 selectInput("input_scale", "上传值的尺度", c("未取 log2" = "raw", "已取 log2" = "logged")),
+                 conditionalPanel("input.input_scale == 'raw'",
+                   selectInput("plot_scale", "绘图尺度", c("取 log2 绘图" = "log", "按上传值绘图" = "asis"))),
+                 textInput("measure", "纵轴指标名称（可选）", value = ""),
+                 plotOutput("abundance"), tableOutput("values")),
         tabPanel("火山图",
           fileInput("diff_file", "差异结果表（CSV）", accept = ".csv"),
           helpText("log2FC 的正值表示 condition_A 相对 condition_B 升高。"),
@@ -243,17 +248,42 @@ server <- function(input, output, session) {
     data.frame(sample_id = ids, source_column = selected)
   })
   output$quant_matches <- renderTable(quant_matches())
-  uploaded_long <- reactive({
+  raw_long <- reactive({
     validate(need(input$long_file, "请上传蛋白丰度长表。"))
     x <- tryCatch(read.csv(input$long_file$datapath, check.names = FALSE,
                            colClasses = "character", fileEncoding = "UTF-8-BOM"),
                   error = function(e) NULL)
     validate(need(!is.null(x) && nrow(x) > 0, "请上传含数据行的 CSV 长表。"),
              need(!anyDuplicated(names(x)), "请修正重复列名。"))
-    fields <- c("protein_id", "gene_name", "sample_id", "condition", "replicate", "intensity")
-    missing <- setdiff(fields, names(x))
-    validate(need(!length(missing), paste("缺少长表字段：", paste(missing, collapse = ", "))))
-    x <- x[fields]
+    validate(need(all(nzchar(trimws(names(x)))), "请补全空白列名。"))
+    x
+  })
+
+  long_aliases <- c(volcano_aliases[c("protein_id", "gene_name")],
+                    list(sample_id = sample_aliases$label,
+                         condition = sample_aliases$condition,
+                         replicate = sample_aliases$replicate,
+                         intensity = c("intensity", "Abundance", "LFQ intensity", "丰度", "强度")))
+
+  output$long_mapping_ui <- renderUI({
+    cols <- names(raw_long())
+    tagList(h4("长表列名映射"),
+      lapply(names(long_aliases), function(f) {
+        selectInput(paste0("long_col_", f), f, c("请选择" = "", cols),
+                    selected = suggest_column(cols, long_aliases[[f]]), selectize = FALSE)
+      }))
+  })
+
+  uploaded_long <- reactive({
+    raw <- raw_long()
+    mapping <- vapply(names(long_aliases), function(f) {
+      col <- input[[paste0("long_col_", f)]]
+      if (is.null(col)) "" else col
+    }, character(1))
+    missing <- names(mapping)[!mapping %in% names(raw)]
+    validate(need(!length(missing), paste("请选择对应列：", paste(missing, collapse = ", "))),
+             need(!anyDuplicated(unname(mapping)), "每个长表字段应使用不同的列。"))
+    x <- setNames(raw[unname(mapping)], names(mapping))
     for (f in c("sample_id", "condition", "replicate")) {
       validate(need(all(!is.na(x[[f]]) & nzchar(trimws(x[[f]]))), paste("长表含空值：", f)))
     }
@@ -336,17 +366,34 @@ server <- function(input, output, session) {
                           big.mark = ",", trim = TRUE)
     x
   }, na = "NA")
-  output$abundance <- renderPlot({
+  abundance_display <- reactive({
     x <- values()
-    keep <- is.finite(x$intensity) & x$intensity > 0
-    validate(need(any(keep), "该蛋白组没有正的有限 LFQ 强度。"))
-    group <- factor(x$condition[keep], levels = unique(x$condition))
-    stripchart(split(log2(x$intensity[keep]), group), vertical = TRUE,
-               method = "stack", pch = 19, col = "#237478", main = input$gene,
-               xlab = "实验条件", ylab = "log2(LFQ intensity)")
-    mtext("仅绘制正强度；下表保留原始值", side = 3, cex = 0.8)
+    logged <- identical(input$input_scale, "logged")
+    transform <- !logged && !identical(input$plot_scale, "asis")
+    keep <- is.finite(x$intensity)
+    if (transform) keep <- keep & x$intensity > 0
+    validate(need(any(keep), "当前尺度下没有可绘制的数值。"))
+    y <- x$intensity[keep]
+    if (transform) y <- log2(y)
+    label <- trimws(input$measure)
+    if (!length(label) || !nzchar(label)) {
+      lfq <- identical(input$quant_format, "wide") && identical(input$quant_mode, "lfq")
+      label <- if (lfq) "LFQ intensity" else "蛋白表达值"
+    }
+    list(y = y, condition = factor(x$condition[keep], levels = unique(x$condition)),
+         axis = if (logged || transform) paste0("log2(", label, ")") else label,
+         excluded = sum(!keep))
   })
 
+  output$abundance <- renderPlot({
+    display <- abundance_display()
+    stripchart(split(display$y, display$condition), vertical = TRUE, xaxt = "n",
+               method = "stack", pch = 19, col = "#237478", main = input$gene,
+               xlab = "实验条件", ylab = display$axis)
+    axis(1, at = seq_along(levels(display$condition)), labels = levels(display$condition))
+    mtext(sprintf("绘制 %d 条，跳过 %d 条；下表显示上传值。",
+                  length(display$y), display$excluded), side = 3, cex = 0.8)
+  })
   sample_qc <- reactive({
     qc <- summarise_sample_qc(long_data())
     qc[order(-qc$zero_pct), , drop = FALSE]
@@ -372,6 +419,8 @@ server <- function(input, output, session) {
 }
 
 shinyApp(ui, server)
+
+
 
 
 
