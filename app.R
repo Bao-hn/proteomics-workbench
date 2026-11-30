@@ -12,7 +12,7 @@ ui <- fluidPage(
     mainPanel(
       
       tabsetPanel(
-        tabPanel("样本质控", tableOutput("sample_qc")),
+        tabPanel("样本质控", uiOutput("export_actions"), tableOutput("sample_qc")),
         tabPanel("基因丰度", selectizeInput("gene", "搜索基因", choices = NULL),
                  uiOutput("group_ui"), plotOutput("abundance"), tableOutput("values")),
         tabPanel("火山图",
@@ -315,13 +315,32 @@ server <- function(input, output, session) {
     mtext("仅绘制正强度；下表保留原始值", side = 3, cex = 0.8)
   })
 
-  output$sample_qc <- renderTable({
+  sample_qc <- reactive({
     qc <- summarise_sample_qc(long_data())
-    qc[order(-qc$zero_pct), ]
-  }, digits = 1)
+    qc[order(-qc$zero_pct), , drop = FALSE]
+  })
+
+  output$export_actions <- renderUI({
+    req(nrow(long_data()) > 0)
+    tagList(downloadButton("export_long", "下载整理后的长表"),
+            downloadButton("export_qc", "下载样本质控表"))
+  })
+
+  output$export_long <- downloadHandler(
+    filename = function() "protein_abundance_long.csv",
+    content = function(path) write.csv(long_data(), path, row.names = FALSE,
+                                       fileEncoding = "UTF-8")
+  )
+  output$export_qc <- downloadHandler(
+    filename = function() "sample_qc.csv",
+    content = function(path) write.csv(sample_qc(), path, row.names = FALSE,
+                                       fileEncoding = "UTF-8")
+  )
+  output$sample_qc <- renderTable(sample_qc(), digits = 1)
 }
 
 shinyApp(ui, server)
+
 
 
 
