@@ -1,5 +1,13 @@
 library(shiny)
 
+read_upload <- function(upload) {
+  extension <- tolower(tools::file_ext(upload$name))
+  separator <- switch(extension, csv = ",", tsv = "\t",
+                      stop("请选择 CSV 或 TSV 文件。"))
+  read.csv(upload$datapath, sep = separator, check.names = FALSE,
+           colClasses = "character", fileEncoding = "UTF-8-BOM")
+}
+
 ui <- fluidPage(
   titlePanel("蛋白质组数据工作台"),
   sidebarLayout(
@@ -8,11 +16,11 @@ ui <- fluidPage(
       radioButtons("quant_format", "定量数据格式",
                    choices = c("宽表＋样本信息表" = "wide", "标准长表" = "long")),
       conditionalPanel("input.quant_format == 'long'",
-        fileInput("long_file", "蛋白丰度长表（CSV）", accept = ".csv"),
+        fileInput("long_file", "蛋白丰度长表（CSV / TSV）", accept = c(".csv", ".tsv")),
         uiOutput("long_mapping_ui")),
       conditionalPanel("input.quant_format == 'wide'",
-      fileInput("proteins", "蛋白定量表（定量宽表 CSV）", accept = ".csv"),
-      fileInput("samples", "样本信息表（CSV）", accept = ".csv"),
+      fileInput("proteins", "蛋白定量表（定量宽表 CSV / TSV）", accept = c(".csv", ".tsv")),
+      fileInput("samples", "样本信息表（CSV / TSV）", accept = c(".csv", ".tsv")),
       uiOutput("sample_mapping_ui"), uiOutput("quant_mapping_ui"))
     ),
     mainPanel(
@@ -27,7 +35,7 @@ ui <- fluidPage(
                  textInput("measure", "纵轴指标名称（可选）", value = ""),
                  plotOutput("abundance"), tableOutput("values")),
         tabPanel("火山图",
-          fileInput("diff_file", "差异结果表（CSV）", accept = ".csv"),
+          fileInput("diff_file", "差异结果表（CSV / TSV）", accept = c(".csv", ".tsv")),
           helpText("log2FC 的正值表示 condition_A 相对 condition_B 升高。"),
           uiOutput("mapping_ui"), tableOutput("mapping_preview"),
           uiOutput("volcano_controls"), textOutput("volcano_count"),
@@ -57,10 +65,9 @@ suggest_column <- function(columns, aliases) {
 server <- function(input, output, session) {
   raw_diff <- reactive({
     validate(need(input$diff_file, "请上传差异结果表。"))
-    x <- tryCatch(read.csv(input$diff_file$datapath, check.names = FALSE,
-                           colClasses = "character", fileEncoding = "UTF-8-BOM"),
+    x <- tryCatch(read_upload(input$diff_file),
                   error = function(e) NULL)
-    validate(need(!is.null(x), "无法读取 CSV，请检查编码和分隔符。"))
+    validate(need(!is.null(x), "无法读取 CSV / TSV，请检查编码和分隔符。"))
     validate(need(nrow(x) > 0L, "文件没有数据行。"),
              need(all(nzchar(trimws(names(x)))) && !anyDuplicated(names(x)),
                   "请修正空白或重复列名。"))
@@ -174,10 +181,9 @@ server <- function(input, output, session) {
 
   raw_samples <- reactive({
     req(input$samples)
-    x <- tryCatch(read.csv(input$samples$datapath, check.names = FALSE,
-                           colClasses = "character", fileEncoding = "UTF-8-BOM"),
+    x <- tryCatch(read_upload(input$samples),
                   error = function(e) NULL)
-    validate(need(!is.null(x) && nrow(x) > 0, "请上传包含样本记录的 CSV。"),
+    validate(need(!is.null(x) && nrow(x) > 0, "请上传包含样本记录的 CSV / TSV。"),
              need(all(nzchar(trimws(names(x)))) && !anyDuplicated(names(x)),
                   "样本表含空白或重复列名，请修正后上传。"))
     x
@@ -210,10 +216,9 @@ server <- function(input, output, session) {
   })
   raw_quant <- reactive({
     req(input$proteins)
-    x <- tryCatch(read.csv(input$proteins$datapath, check.names = FALSE,
-                           colClasses = "character", fileEncoding = "UTF-8-BOM"),
+    x <- tryCatch(read_upload(input$proteins),
                   error = function(e) NULL)
-    validate(need(!is.null(x) && nrow(x) > 0, "请上传有数据行的定量 CSV。"),
+    validate(need(!is.null(x) && nrow(x) > 0, "请上传有数据行的定量 CSV / TSV。"),
              need(!anyDuplicated(names(x)), "定量表含重复列名。"))
     x
   })
@@ -250,10 +255,9 @@ server <- function(input, output, session) {
   output$quant_matches <- renderTable(quant_matches())
   raw_long <- reactive({
     validate(need(input$long_file, "请上传蛋白丰度长表。"))
-    x <- tryCatch(read.csv(input$long_file$datapath, check.names = FALSE,
-                           colClasses = "character", fileEncoding = "UTF-8-BOM"),
+    x <- tryCatch(read_upload(input$long_file),
                   error = function(e) NULL)
-    validate(need(!is.null(x) && nrow(x) > 0, "请上传含数据行的 CSV 长表。"),
+    validate(need(!is.null(x) && nrow(x) > 0, "请上传含数据行的 CSV / TSV 长表。"),
              need(!anyDuplicated(names(x)), "请修正重复列名。"))
     validate(need(all(nzchar(trimws(names(x)))), "请补全空白列名。"))
     x
@@ -419,6 +423,7 @@ server <- function(input, output, session) {
 }
 
 shinyApp(ui, server)
+
 
 
 
