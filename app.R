@@ -6,7 +6,8 @@ ui <- fluidPage(
     sidebarPanel(
       h3("上传实验数据"),
       fileInput("proteins", "蛋白定量表（MaxQuant CSV）", accept = ".csv"),
-      fileInput("samples", "样本信息表（CSV）", accept = ".csv")
+      fileInput("samples", "样本信息表（CSV）", accept = ".csv"),
+      uiOutput("sample_mapping_ui")
     ),
     mainPanel(
       
@@ -154,14 +155,55 @@ server <- function(input, output, session) {
                    yaxis = list(title = paste0("-log10(", input$metric, ")")))
   })
 
+  sample_aliases <- list(
+    label = c("label", "SampleID", "sample", "样本编号"),
+    condition = c("condition", "Group", "实验分组", "分组"),
+    replicate = c("replicate", "Rep", "重复编号")
+  )
+
+  raw_samples <- reactive({
+    req(input$samples)
+    x <- tryCatch(read.csv(input$samples$datapath, check.names = FALSE,
+                           colClasses = "character", fileEncoding = "UTF-8-BOM"),
+                  error = function(e) NULL)
+    validate(need(!is.null(x) && nrow(x) > 0, "请上传包含样本记录的 CSV。"),
+             need(all(nzchar(trimws(names(x)))) && !anyDuplicated(names(x)),
+                  "样本表含空白或重复列名，请修正后上传。"))
+    x
+  })
+
+  output$sample_mapping_ui <- renderUI({
+    cols <- names(raw_samples())
+    titles <- c(label = "样本编号", condition = "分组", replicate = "重复编号")
+    tagList(h4("样本表列名映射"),
+      lapply(names(sample_aliases), function(f) {
+        selectInput(paste0("sample_col_", f), titles[[f]],
+                    choices = c("请选择" = "", cols),
+                    selected = suggest_column(cols, sample_aliases[[f]]),
+                    selectize = FALSE)
+      }))
+  })
+
+  mapped_samples <- reactive({
+    x <- raw_samples()
+    columns <- vapply(names(sample_aliases), function(f) {
+      value <- input[[paste0("sample_col_", f)]]
+      if (is.null(value)) "" else value
+    }, character(1))
+    validate(need(all(columns %in% names(x)), "请为样本编号、分组和重复编号各选一列。"),
+             need(!anyDuplicated(unname(columns)), "三个样本字段应使用不同的列。"))
+    out <- setNames(x[unname(columns)], names(columns))
+    validate(need(all(vapply(out, function(v) all(!is.na(v) & nzchar(trimws(v))),
+                             logical(1))), "样本编号、分组或重复编号含空值，请核对。"))
+    out
+  })
   long_data <- reactive({
     validate(need(input$proteins, "请上传蛋白定量表。"))
     validate(need(input$samples, "请上传样本信息表。"))
     
+    samples <- mapped_samples()
     tryCatch({
       proteins <- read.csv(input$proteins$datapath, check.names = FALSE)
-      samples <- read.csv(input$samples$datapath, check.names = FALSE,
-                          colClasses = "character")
       reshape_maxquant(proteins, samples)
     }, error = function(e) {
       validate(need(FALSE, paste("请检查上传文件：", conditionMessage(e))))
@@ -226,6 +268,7 @@ server <- function(input, output, session) {
 }
 
 shinyApp(ui, server)
+
 
 
 
