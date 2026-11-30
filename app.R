@@ -5,9 +5,15 @@ ui <- fluidPage(
   sidebarLayout(
     sidebarPanel(
       h3("上传实验数据"),
+      radioButtons("quant_format", "定量数据格式",
+                   choices = c("宽表＋样本信息表" = "wide", "标准长表" = "long")),
+      conditionalPanel("input.quant_format == 'long'",
+        fileInput("long_file", "蛋白丰度长表（CSV）", accept = ".csv"),
+        helpText("可直接上传本平台导出的 protein_abundance_long.csv。")),
+      conditionalPanel("input.quant_format == 'wide'",
       fileInput("proteins", "蛋白定量表（定量宽表 CSV）", accept = ".csv"),
       fileInput("samples", "样本信息表（CSV）", accept = ".csv"),
-      uiOutput("sample_mapping_ui"), uiOutput("quant_mapping_ui")
+      uiOutput("sample_mapping_ui"), uiOutput("quant_mapping_ui"))
     ),
     mainPanel(
       
@@ -237,7 +243,33 @@ server <- function(input, output, session) {
     data.frame(sample_id = ids, source_column = selected)
   })
   output$quant_matches <- renderTable(quant_matches())
+  uploaded_long <- reactive({
+    validate(need(input$long_file, "请上传蛋白丰度长表。"))
+    x <- tryCatch(read.csv(input$long_file$datapath, check.names = FALSE,
+                           colClasses = "character", fileEncoding = "UTF-8-BOM"),
+                  error = function(e) NULL)
+    validate(need(!is.null(x) && nrow(x) > 0, "请上传含数据行的 CSV 长表。"),
+             need(!anyDuplicated(names(x)), "请修正重复列名。"))
+    fields <- c("protein_id", "gene_name", "sample_id", "condition", "replicate", "intensity")
+    missing <- setdiff(fields, names(x))
+    validate(need(!length(missing), paste("缺少长表字段：", paste(missing, collapse = ", "))))
+    x <- x[fields]
+    for (f in c("sample_id", "condition", "replicate")) {
+      validate(need(all(!is.na(x[[f]]) & nzchar(trimws(x[[f]]))), paste("长表含空值：", f)))
+    }
+    metadata <- unique(x[c("sample_id", "condition", "replicate")])
+    conflicts <- metadata$sample_id[duplicated(metadata$sample_id)]
+    validate(need(!length(conflicts), paste("同一样本的分组或重复编号冲突：",
+                                            paste(unique(conflicts), collapse = ", "))))
+    raw <- trimws(x$intensity)
+    x$intensity <- suppressWarnings(as.numeric(raw))
+    invalid <- which(!is.na(raw) & raw != "" & !is.finite(x$intensity))
+    validate(need(!length(invalid), paste("强度无效，数据行：", paste(head(invalid, 5), collapse = ", "))))
+    x
+  })
+
   long_data <- reactive({
+    if (identical(input$quant_format, "long")) return(uploaded_long())
     validate(need(input$proteins, "请上传蛋白定量表。"))
     validate(need(input$samples, "请上传样本信息表。"))
     
@@ -340,6 +372,7 @@ server <- function(input, output, session) {
 }
 
 shinyApp(ui, server)
+
 
 
 
