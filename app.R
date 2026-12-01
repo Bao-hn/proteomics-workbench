@@ -4,13 +4,21 @@ read_upload <- function(upload, sheet = NULL) {
   extension <- tolower(tools::file_ext(upload$name))
   if (extension == "xlsx") {
     req(sheet)
-    return(as.data.frame(readxl::read_xlsx(upload$datapath, sheet = sheet,
-      col_types = "text", trim_ws = FALSE, .name_repair = "minimal"), check.names = FALSE))
+    data <- as.data.frame(readxl::read_xlsx(upload$datapath, sheet = sheet,
+      col_types = "text", trim_ws = FALSE, .name_repair = "minimal"))
+  } else {
+    separator <- switch(extension, csv = ",", tsv = "\t",
+                        stop("请选择 CSV、TSV 或 XLSX 文件。"))
+    data <- read.csv(upload$datapath, sep = separator, check.names = FALSE,
+                     colClasses = "character", fileEncoding = "UTF-8-BOM")
   }
-  separator <- switch(extension, csv = ",", tsv = "\t",
-                      stop("请选择 CSV、TSV 或 XLSX 文件。"))
-  read.csv(upload$datapath, sep = separator, check.names = FALSE,
-           colClasses = "character", fileEncoding = "UTF-8-BOM")
+  names(data) <- trimws(names(data))
+  if (anyDuplicated(names(data))) {
+    stop("去除列名首尾空格后出现重名列。")
+  }
+  has_value <- function(column) !is.na(column) & nzchar(trimws(column))
+  populated <- Reduce(`|`, lapply(data, has_value), init = rep(FALSE, nrow(data)))
+  data[populated, , drop = FALSE]
 }
 
 ui <- fluidPage(
@@ -19,9 +27,9 @@ ui <- fluidPage(
     sidebarPanel(
       h3("上传实验数据"),
       radioButtons("quant_format", "定量数据格式",
-                   choices = c("宽表＋样本信息表" = "wide", "标准长表" = "long")),
-      conditionalPanel("input.quant_format == 'long'",
-        fileInput("long_file", "蛋白丰度长表（CSV / TSV / XLSX）", accept = c(".csv", ".tsv", ".xlsx")),
+                   choices = c("宽表＋样本信息表" = "wide", "标准长表" = "long", "样本行宽表" = "rows")),
+      conditionalPanel("input.quant_format == 'long' || input.quant_format == 'rows'",
+        fileInput("long_file", "蛋白丰度表（CSV / TSV / XLSX）", accept = c(".csv", ".tsv", ".xlsx")),
         uiOutput("long_file_sheet_ui"),
         uiOutput("long_mapping_ui")),
       conditionalPanel("input.quant_format == 'wide'",
@@ -86,7 +94,7 @@ server <- function(input, output, session) {
   raw_diff <- reactive({
     validate(need(input$diff_file, "请上传差异结果表。"))
     x <- tryCatch(read_upload(input$diff_file, input$diff_file_sheet),
-                  error = function(e) NULL)
+                  error = function(e) validate(need(FALSE, conditionMessage(e))))
     validate(need(!is.null(x), "无法读取 CSV / TSV / XLSX，请检查编码和分隔符。"))
     validate(need(nrow(x) > 0L, "文件没有数据行。"),
              need(all(nzchar(trimws(names(x)))) && !anyDuplicated(names(x)),
@@ -206,7 +214,7 @@ server <- function(input, output, session) {
   raw_samples <- reactive({
     req(input$samples)
     x <- tryCatch(read_upload(input$samples, input$samples_sheet),
-                  error = function(e) NULL)
+                  error = function(e) validate(need(FALSE, conditionMessage(e))))
     validate(need(!is.null(x) && nrow(x) > 0, "请上传包含样本记录的 CSV / TSV / XLSX。"),
              need(all(nzchar(trimws(names(x)))) && !anyDuplicated(names(x)),
                   "样本表含空白或重复列名，请修正后上传。"))
@@ -241,7 +249,7 @@ server <- function(input, output, session) {
   raw_quant <- reactive({
     req(input$proteins)
     x <- tryCatch(read_upload(input$proteins, input$proteins_sheet),
-                  error = function(e) NULL)
+                  error = function(e) validate(need(FALSE, conditionMessage(e))))
     validate(need(!is.null(x) && nrow(x) > 0, "请上传有数据行的定量 CSV / TSV / XLSX。"),
              need(!anyDuplicated(names(x)), "定量表含重复列名。"))
     x
@@ -280,7 +288,7 @@ server <- function(input, output, session) {
   raw_long <- reactive({
     validate(need(input$long_file, "请上传蛋白丰度长表。"))
     x <- tryCatch(read_upload(input$long_file, input$long_file_sheet),
-                  error = function(e) NULL)
+                  error = function(e) validate(need(FALSE, conditionMessage(e))))
     validate(need(!is.null(x) && nrow(x) > 0, "请上传含数据行的 CSV / TSV / XLSX 长表。"),
              need(!anyDuplicated(names(x)), "请修正重复列名。"))
     validate(need(all(nzchar(trimws(names(x)))), "请补全空白列名。"))
@@ -295,6 +303,18 @@ server <- function(input, output, session) {
 
   output$long_mapping_ui <- renderUI({
     cols <- names(raw_long())
+    if (identical(input$quant_format, "rows")) {
+      choices <- c("请选择" = "", cols)
+      return(tagList(
+        selectInput("row_sample", "样本编号", choices,
+                    selected = suggest_column(cols, c("Sample ID", "样本编号"))),
+        selectInput("row_condition", "分组", choices,
+                    selected = suggest_column(cols, c("condition", "group", "分组"))),
+        uiOutput("row_group_labels_ui"),
+        selectizeInput("row_markers", "蛋白测量列（可多选）", cols, multiple = TRUE),
+        numericInput("row_footer", "末尾说明行数（空白行已自动移除）", 0, min = 0, step = 1)
+      ))
+    }
     tagList(h4("长表列名映射"),
       lapply(names(long_aliases), function(f) {
         selectInput(paste0("long_col_", f), f, c("请选择" = "", cols),
@@ -326,7 +346,54 @@ server <- function(input, output, session) {
     x
   })
 
+  group_key <- reactive({
+    header <- req(input$row_condition)
+    if (!grepl("\\([^()]+\\)\\s*$", header)) return(NULL)
+    legend <- sub("^.*\\(([^()]*)\\)\\s*$", "\\1", header)
+    pairs <- strsplit(strsplit(legend, "[,，]")[[1]], "=", fixed = TRUE)
+    if (!all(lengths(pairs) == 2L)) return(NULL)
+    codes <- trimws(vapply(pairs, `[[`, character(1), 1))
+    labels <- trimws(vapply(pairs, `[[`, character(1), 2))
+    if (!all(nzchar(codes) & nzchar(labels)) || anyDuplicated(codes) || anyDuplicated(labels)) return(NULL)
+    setNames(labels, codes)
+  })
+  output$row_group_labels_ui <- renderUI({
+    key <- req(group_key())
+    checkboxInput("use_group_labels", paste("使用表头分组名称", paste(names(key), key, sep = "=", collapse = "，")), FALSE)
+  })
+  unit_suffix <- "[[:space:]]+([pnumµμ]?g/[mM]?[lL])$"
+  sample_rows <- reactive({
+    x <- raw_long()
+    id <- input$row_sample
+    group <- input$row_condition
+    markers <- input$row_markers
+    req(id, group, markers)
+    fields <- c(id, group, markers)
+    validate(need(all(fields %in% names(x)) && !anyDuplicated(fields), "请为编号、分组和蛋白测量选择不同的列。"))
+    footer <- req(input$row_footer)
+    validate(need(is.finite(footer) && footer >= 0 && footer == floor(footer) && footer < nrow(x),
+                  "请填写有效的末尾说明行数。"))
+    x <- head(x, nrow(x) - footer)
+    ids <- trimws(x[[id]])
+    groups <- trimws(x[[group]])
+    validate(need(all(!is.na(ids) & nzchar(ids)) && !anyDuplicated(ids), "样本编号须唯一且非空。"),
+             need(all(!is.na(groups) & nzchar(groups)), "请补全分组。"))
+    key <- group_key()
+    if (isTRUE(input$use_group_labels) && !is.null(key)) {
+      validate(need(all(groups %in% names(key)), "部分分组编码在表头中没有对应名称，请核对或取消勾选。"))
+      groups <- unname(key[groups])
+    }
+    rows <- lapply(markers, function(marker) {
+      raw <- trimws(x[[marker]])
+      value <- suppressWarnings(as.numeric(raw))
+      validate(need(all(is.na(raw) | raw == "" | is.finite(value)), paste("测量列含非数值：", marker)))
+      data.frame(protein_id = marker, gene_name = sub(unit_suffix, "", marker), sample_id = ids,
+                 condition = groups, replicate = "未提供", intensity = value)
+    })
+    do.call(rbind, rows)
+  })
   long_data <- reactive({
+    if (identical(input$quant_format, "rows")) return(sample_rows())
     if (identical(input$quant_format, "long")) return(uploaded_long())
     validate(need(input$proteins, "请上传蛋白定量表。"))
     validate(need(input$samples, "请上传样本信息表。"))
@@ -407,6 +474,12 @@ server <- function(input, output, session) {
     if (!length(label) || !nzchar(label)) {
       lfq <- identical(input$quant_format, "wide") && identical(input$quant_mode, "lfq")
       label <- if (lfq) "LFQ intensity" else "蛋白表达值"
+      marker <- groups()
+      if (length(marker) > 1L) marker <- input$group
+      if (length(marker) == 1L && grepl(unit_suffix, marker)) {
+        unit <- sub(paste0("^.*?", unit_suffix), "\\1", marker, perl = TRUE)
+        label <- paste0("蛋白浓度（", unit, "）")
+      }
     }
     list(y = y, condition = factor(x$condition[keep], levels = unique(x$condition)),
          axis = if (logged || transform) paste0("log2(", label, ")") else label,
