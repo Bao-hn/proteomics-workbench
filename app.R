@@ -1,9 +1,14 @@
 library(shiny)
 
-read_upload <- function(upload) {
+read_upload <- function(upload, sheet = NULL) {
   extension <- tolower(tools::file_ext(upload$name))
+  if (extension == "xlsx") {
+    req(sheet)
+    return(as.data.frame(readxl::read_xlsx(upload$datapath, sheet = sheet,
+      col_types = "text", trim_ws = FALSE, .name_repair = "minimal"), check.names = FALSE))
+  }
   separator <- switch(extension, csv = ",", tsv = "\t",
-                      stop("请选择 CSV 或 TSV 文件。"))
+                      stop("请选择 CSV、TSV 或 XLSX 文件。"))
   read.csv(upload$datapath, sep = separator, check.names = FALSE,
            colClasses = "character", fileEncoding = "UTF-8-BOM")
 }
@@ -16,11 +21,14 @@ ui <- fluidPage(
       radioButtons("quant_format", "定量数据格式",
                    choices = c("宽表＋样本信息表" = "wide", "标准长表" = "long")),
       conditionalPanel("input.quant_format == 'long'",
-        fileInput("long_file", "蛋白丰度长表（CSV / TSV）", accept = c(".csv", ".tsv")),
+        fileInput("long_file", "蛋白丰度长表（CSV / TSV / XLSX）", accept = c(".csv", ".tsv", ".xlsx")),
+        uiOutput("long_file_sheet_ui"),
         uiOutput("long_mapping_ui")),
       conditionalPanel("input.quant_format == 'wide'",
-      fileInput("proteins", "蛋白定量表（定量宽表 CSV / TSV）", accept = c(".csv", ".tsv")),
-      fileInput("samples", "样本信息表（CSV / TSV）", accept = c(".csv", ".tsv")),
+      fileInput("proteins", "蛋白定量表（定量宽表 CSV / TSV / XLSX）", accept = c(".csv", ".tsv", ".xlsx")),
+      uiOutput("proteins_sheet_ui"),
+      fileInput("samples", "样本信息表（CSV / TSV / XLSX）", accept = c(".csv", ".tsv", ".xlsx")),
+      uiOutput("samples_sheet_ui"),
       uiOutput("sample_mapping_ui"), uiOutput("quant_mapping_ui"))
     ),
     mainPanel(
@@ -35,7 +43,8 @@ ui <- fluidPage(
                  textInput("measure", "纵轴指标名称（可选）", value = ""),
                  plotOutput("abundance"), tableOutput("values")),
         tabPanel("火山图",
-          fileInput("diff_file", "差异结果表（CSV / TSV）", accept = c(".csv", ".tsv")),
+          fileInput("diff_file", "差异结果表（CSV / TSV / XLSX）", accept = c(".csv", ".tsv", ".xlsx")),
+          uiOutput("diff_file_sheet_ui"),
           helpText("log2FC 的正值表示 condition_A 相对 condition_B 升高。"),
           uiOutput("mapping_ui"), tableOutput("mapping_preview"),
           uiOutput("volcano_controls"), textOutput("volcano_count"),
@@ -63,11 +72,22 @@ suggest_column <- function(columns, aliases) {
   if (length(hits) == 1L) hits else ""
 }
 server <- function(input, output, session) {
+  lapply(c("long_file", "proteins", "samples", "diff_file"), function(id) {
+    sheet_id <- paste0(id, "_sheet")
+    output[[paste0(sheet_id, "_ui")]] <- renderUI({
+      upload <- input[[id]]
+      req(upload, tolower(tools::file_ext(upload$name)) == "xlsx")
+      validate(need(requireNamespace("readxl", quietly = TRUE), "请先安装 readxl 包。"))
+      sheets <- tryCatch(readxl::excel_sheets(upload$datapath), error = function(e) NULL)
+      validate(need(length(sheets) > 0, "无法读取 Excel 工作表，请检查文件。"))
+      selectInput(sheet_id, "Excel 工作表", choices = sheets)
+    })
+  })
   raw_diff <- reactive({
     validate(need(input$diff_file, "请上传差异结果表。"))
-    x <- tryCatch(read_upload(input$diff_file),
+    x <- tryCatch(read_upload(input$diff_file, input$diff_file_sheet),
                   error = function(e) NULL)
-    validate(need(!is.null(x), "无法读取 CSV / TSV，请检查编码和分隔符。"))
+    validate(need(!is.null(x), "无法读取 CSV / TSV / XLSX，请检查编码和分隔符。"))
     validate(need(nrow(x) > 0L, "文件没有数据行。"),
              need(all(nzchar(trimws(names(x)))) && !anyDuplicated(names(x)),
                   "请修正空白或重复列名。"))
@@ -114,7 +134,11 @@ server <- function(input, output, session) {
 
   output$mapping_preview <- renderTable(head(mapped_diff(), 5), striped = TRUE)
   confirmed <- reactiveVal(NULL)
-  signature <- reactive(list(file = input$diff_file$datapath, columns = selection()))
+  signature <- reactive(list(
+    file = input$diff_file$datapath,
+    sheet = input$diff_file_sheet,
+    columns = selection()
+  ))
   observeEvent(input$apply_mapping, {
     req(mapped_diff())
     confirmed(signature())
@@ -181,9 +205,9 @@ server <- function(input, output, session) {
 
   raw_samples <- reactive({
     req(input$samples)
-    x <- tryCatch(read_upload(input$samples),
+    x <- tryCatch(read_upload(input$samples, input$samples_sheet),
                   error = function(e) NULL)
-    validate(need(!is.null(x) && nrow(x) > 0, "请上传包含样本记录的 CSV / TSV。"),
+    validate(need(!is.null(x) && nrow(x) > 0, "请上传包含样本记录的 CSV / TSV / XLSX。"),
              need(all(nzchar(trimws(names(x)))) && !anyDuplicated(names(x)),
                   "样本表含空白或重复列名，请修正后上传。"))
     x
@@ -216,9 +240,9 @@ server <- function(input, output, session) {
   })
   raw_quant <- reactive({
     req(input$proteins)
-    x <- tryCatch(read_upload(input$proteins),
+    x <- tryCatch(read_upload(input$proteins, input$proteins_sheet),
                   error = function(e) NULL)
-    validate(need(!is.null(x) && nrow(x) > 0, "请上传有数据行的定量 CSV / TSV。"),
+    validate(need(!is.null(x) && nrow(x) > 0, "请上传有数据行的定量 CSV / TSV / XLSX。"),
              need(!anyDuplicated(names(x)), "定量表含重复列名。"))
     x
   })
@@ -255,9 +279,9 @@ server <- function(input, output, session) {
   output$quant_matches <- renderTable(quant_matches())
   raw_long <- reactive({
     validate(need(input$long_file, "请上传蛋白丰度长表。"))
-    x <- tryCatch(read_upload(input$long_file),
+    x <- tryCatch(read_upload(input$long_file, input$long_file_sheet),
                   error = function(e) NULL)
-    validate(need(!is.null(x) && nrow(x) > 0, "请上传含数据行的 CSV / TSV 长表。"),
+    validate(need(!is.null(x) && nrow(x) > 0, "请上传含数据行的 CSV / TSV / XLSX 长表。"),
              need(!anyDuplicated(names(x)), "请修正重复列名。"))
     validate(need(all(nzchar(trimws(names(x)))), "请补全空白列名。"))
     x
