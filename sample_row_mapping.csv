@@ -1,0 +1,7 @@
+"role","column"
+"sample","Sample ID"
+"condition","Diagnosis (1=Control, 2=Benign, 3=PDAC)"
+"marker","LYVE1 ng/ml"
+"marker","REG1B ng/ml"
+"marker","TFF1 ng/ml"
+"metadata","Patient's Cohort"

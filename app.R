@@ -2,13 +2,14 @@ library(shiny)
 
 read_upload <- function(upload, sheet = NULL) {
   extension <- tolower(tools::file_ext(upload$name))
-  if (extension == "xlsx") {
+  if (extension %in% c("xls", "xlsx")) {
     req(sheet)
-    data <- as.data.frame(readxl::read_xlsx(upload$datapath, sheet = sheet,
+    reader <- if (extension == "xls") readxl::read_xls else readxl::read_xlsx
+    data <- as.data.frame(reader(upload$datapath, sheet = sheet,
       col_types = "text", trim_ws = FALSE, .name_repair = "minimal"))
   } else {
     separator <- switch(extension, csv = ",", tsv = "\t",
-                        stop("请选择 CSV、TSV 或 XLSX 文件。"))
+                        stop("请选择 CSV、TSV、XLS 或 XLSX 文件。"))
     data <- read.csv(upload$datapath, sep = separator, check.names = FALSE,
                      colClasses = "character", fileEncoding = "UTF-8-BOM")
   }
@@ -29,20 +30,23 @@ ui <- fluidPage(
       radioButtons("quant_format", "定量数据格式",
                    choices = c("宽表＋样本信息表" = "wide", "标准长表" = "long", "样本行宽表" = "rows")),
       conditionalPanel("input.quant_format == 'long' || input.quant_format == 'rows'",
-        fileInput("long_file", "蛋白丰度表（CSV / TSV / XLSX）", accept = c(".csv", ".tsv", ".xlsx")),
+        fileInput("long_file", "蛋白丰度表（CSV / TSV / XLS / XLSX）", accept = c(".csv", ".tsv", ".xls", ".xlsx")),
         uiOutput("long_file_sheet_ui"),
+        conditionalPanel("input.quant_format == 'rows'",
+          fileInput("template_file", "载入映射模板（sample_row_mapping.csv）", accept = ".csv"),
+          textOutput("template_status")),
         uiOutput("long_mapping_ui")),
       conditionalPanel("input.quant_format == 'wide'",
-      fileInput("proteins", "蛋白定量表（定量宽表 CSV / TSV / XLSX）", accept = c(".csv", ".tsv", ".xlsx")),
+      fileInput("proteins", "蛋白定量表（定量宽表 CSV / TSV / XLS / XLSX）", accept = c(".csv", ".tsv", ".xls", ".xlsx")),
       uiOutput("proteins_sheet_ui"),
-      fileInput("samples", "样本信息表（CSV / TSV / XLSX）", accept = c(".csv", ".tsv", ".xlsx")),
+      fileInput("samples", "样本信息表（CSV / TSV / XLS / XLSX）", accept = c(".csv", ".tsv", ".xls", ".xlsx")),
       uiOutput("samples_sheet_ui"),
       uiOutput("sample_mapping_ui"), uiOutput("quant_mapping_ui"))
     ),
     mainPanel(
       
       tabsetPanel(
-        tabPanel("样本质控", uiOutput("export_actions"), tableOutput("sample_qc")),
+        tabPanel("样本质控", textOutput("import_summary"), uiOutput("export_actions"), tableOutput("sample_qc")),
         tabPanel("基因丰度", selectizeInput("gene", "搜索基因", choices = NULL),
                  uiOutput("group_ui"),
                  selectInput("input_scale", "上传值的尺度", c("未取 log2" = "raw", "已取 log2" = "logged")),
@@ -51,7 +55,7 @@ ui <- fluidPage(
                  textInput("measure", "纵轴指标名称（可选）", value = ""),
                  plotOutput("abundance"), tableOutput("values")),
         tabPanel("火山图",
-          fileInput("diff_file", "差异结果表（CSV / TSV / XLSX）", accept = c(".csv", ".tsv", ".xlsx")),
+          fileInput("diff_file", "差异结果表（CSV / TSV / XLS / XLSX）", accept = c(".csv", ".tsv", ".xls", ".xlsx")),
           uiOutput("diff_file_sheet_ui"),
           helpText("log2FC 的正值表示 condition_A 相对 condition_B 升高。"),
           uiOutput("mapping_ui"), tableOutput("mapping_preview"),
@@ -84,7 +88,7 @@ server <- function(input, output, session) {
     sheet_id <- paste0(id, "_sheet")
     output[[paste0(sheet_id, "_ui")]] <- renderUI({
       upload <- input[[id]]
-      req(upload, tolower(tools::file_ext(upload$name)) == "xlsx")
+      req(upload, tolower(tools::file_ext(upload$name)) %in% c("xls", "xlsx"))
       validate(need(requireNamespace("readxl", quietly = TRUE), "请先安装 readxl 包。"))
       sheets <- tryCatch(readxl::excel_sheets(upload$datapath), error = function(e) NULL)
       validate(need(length(sheets) > 0, "无法读取 Excel 工作表，请检查文件。"))
@@ -95,7 +99,7 @@ server <- function(input, output, session) {
     validate(need(input$diff_file, "请上传差异结果表。"))
     x <- tryCatch(read_upload(input$diff_file, input$diff_file_sheet),
                   error = function(e) validate(need(FALSE, conditionMessage(e))))
-    validate(need(!is.null(x), "无法读取 CSV / TSV / XLSX，请检查编码和分隔符。"))
+    validate(need(!is.null(x), "无法读取 CSV / TSV / XLS / XLSX，请检查编码和分隔符。"))
     validate(need(nrow(x) > 0L, "文件没有数据行。"),
              need(all(nzchar(trimws(names(x)))) && !anyDuplicated(names(x)),
                   "请修正空白或重复列名。"))
@@ -215,7 +219,7 @@ server <- function(input, output, session) {
     req(input$samples)
     x <- tryCatch(read_upload(input$samples, input$samples_sheet),
                   error = function(e) validate(need(FALSE, conditionMessage(e))))
-    validate(need(!is.null(x) && nrow(x) > 0, "请上传包含样本记录的 CSV / TSV / XLSX。"),
+    validate(need(!is.null(x) && nrow(x) > 0, "请上传包含样本记录的 CSV / TSV / XLS / XLSX。"),
              need(all(nzchar(trimws(names(x)))) && !anyDuplicated(names(x)),
                   "样本表含空白或重复列名，请修正后上传。"))
     x
@@ -250,7 +254,7 @@ server <- function(input, output, session) {
     req(input$proteins)
     x <- tryCatch(read_upload(input$proteins, input$proteins_sheet),
                   error = function(e) validate(need(FALSE, conditionMessage(e))))
-    validate(need(!is.null(x) && nrow(x) > 0, "请上传有数据行的定量 CSV / TSV / XLSX。"),
+    validate(need(!is.null(x) && nrow(x) > 0, "请上传有数据行的定量 CSV / TSV / XLS / XLSX。"),
              need(!anyDuplicated(names(x)), "定量表含重复列名。"))
     x
   })
@@ -289,7 +293,7 @@ server <- function(input, output, session) {
     validate(need(input$long_file, "请上传蛋白丰度长表。"))
     x <- tryCatch(read_upload(input$long_file, input$long_file_sheet),
                   error = function(e) validate(need(FALSE, conditionMessage(e))))
-    validate(need(!is.null(x) && nrow(x) > 0, "请上传含数据行的 CSV / TSV / XLSX 长表。"),
+    validate(need(!is.null(x) && nrow(x) > 0, "请上传含数据行的 CSV / TSV / XLS / XLSX 长表。"),
              need(!anyDuplicated(names(x)), "请修正重复列名。"))
     validate(need(all(nzchar(trimws(names(x)))), "请补全空白列名。"))
     x
@@ -301,18 +305,60 @@ server <- function(input, output, session) {
                          replicate = sample_aliases$replicate,
                          intensity = c("intensity", "Abundance", "LFQ intensity", "丰度", "强度")))
 
+  mapping_template <- reactiveVal(NULL)
+  template_status <- reactiveVal("")
+  output$template_status <- renderText(template_status())
+  observeEvent(input$template_file, {
+    t <- tryCatch(read.csv(input$template_file$datapath, colClasses = "character",
+                          fileEncoding = "UTF-8-BOM"), error = function(e) NULL)
+    required <- c("sample", "condition", "marker")
+    valid <- identical(names(t), c("role", "column")) && nrow(t) > 0 &&
+      !anyNA(t) && all(nzchar(t$column)) && !anyDuplicated(t$column) &&
+      all(t$role %in% c(required, "metadata")) && all(required %in% t$role) &&
+      sum(t$role == "sample") == 1 && sum(t$role == "condition") == 1
+    if (valid) {
+      mapping_template(t)
+      template_status(paste("已载入字段映射模板", input$template_file$name))
+    } else {
+      template_status("此文件未应用。请选择左侧“保存字段映射模板”生成的 CSV，表头为 role 和 column。")
+    }
+  })
+  output$save_template <- downloadHandler(
+    filename = function() "sample_row_mapping.csv",
+    content = function(path) {
+      req(sample_rows())
+      markers <- input$row_markers
+      extra <- input$row_metadata
+      t <- data.frame(role = c("sample", "condition", rep("marker", length(markers)),
+                               rep("metadata", length(extra))),
+                      column = c(input$row_sample, input$row_condition, markers, extra))
+      write.csv(t, path, row.names = FALSE, fileEncoding = "UTF-8")
+    })
   output$long_mapping_ui <- renderUI({
     cols <- names(raw_long())
     if (identical(input$quant_format, "rows")) {
       choices <- c("请选择" = "", cols)
+      template <- mapping_template()
+      selected <- function(role, fallback = character()) {
+        if (is.null(template)) return(fallback)
+        intersect(template$column[template$role == role], cols)
+      }
+      missing <- setdiff(template$column, cols)
       return(tagList(
+        if (length(missing)) helpText(paste("当前表缺少模板列，请重新核对：", paste(missing, collapse = "、"))),
         selectInput("row_sample", "样本编号", choices,
-                    selected = suggest_column(cols, c("Sample ID", "样本编号"))),
+                    selected = selected("sample", suggest_column(cols, c("Sample ID", "样本编号")))),
         selectInput("row_condition", "分组", choices,
-                    selected = suggest_column(cols, c("condition", "group", "分组"))),
+                    selected = selected("condition", suggest_column(cols, c("condition", "group", "分组")))),
         uiOutput("row_group_labels_ui"),
-        selectizeInput("row_markers", "蛋白测量列（可多选）", cols, multiple = TRUE),
-        numericInput("row_footer", "末尾说明行数（空白行已自动移除）", 0, min = 0, step = 1)
+        selectizeInput("row_markers", "蛋白测量列（可多选）", cols, selected = selected("marker"), multiple = TRUE),
+        selectizeInput("row_metadata", "保留的样本信息（可多选）", cols, selected = selected("metadata"), multiple = TRUE),
+        downloadButton("save_template", "保存字段映射模板"),
+        uiOutput("row_filter_ui"),
+        uiOutput("row_filter_values_ui"),
+        uiOutput("footer_hint"),
+        numericInput("row_footer", "末尾说明行数（空白行已自动移除）", 0, min = 0, step = 1),
+        uiOutput("row_footer_preview")
       ))
     }
     tagList(h4("长表列名映射"),
@@ -332,6 +378,8 @@ server <- function(input, output, session) {
     validate(need(!length(missing), paste("请选择对应列：", paste(missing, collapse = ", "))),
              need(!anyDuplicated(unname(mapping)), "每个长表字段应使用不同的列。"))
     x <- setNames(raw[unname(mapping)], names(mapping))
+    for (field in setdiff(grep("^meta[.]", names(raw), value = TRUE), mapping)) x[[field]] <- raw[[field]]
+
     for (f in c("sample_id", "condition", "replicate")) {
       validate(need(all(!is.na(x[[f]]) & nzchar(trimws(x[[f]]))), paste("长表含空值：", f)))
     }
@@ -362,13 +410,53 @@ server <- function(input, output, session) {
     checkboxInput("use_group_labels", paste("使用表头分组名称", paste(names(key), key, sep = "=", collapse = "，")), FALSE)
   })
   unit_suffix <- "[[:space:]]+([pnumµμ]?g/[mM]?[lL])$"
+  footer_candidate <- reactive({
+    req(identical(input$quant_format, "rows"))
+    x <- raw_long()
+    id <- req(input$row_sample)
+    group <- req(input$row_condition)
+    markers <- req(input$row_markers)
+    req(all(c(id, group, markers) %in% names(x)))
+    filled <- function(v) !is.na(v) & nzchar(trimws(v))
+    measured <- Reduce(`|`, lapply(x[markers], filled))
+    note <- filled(x[[id]]) & !filled(x[[group]]) & !measured
+    last_sample <- which(!note)
+    if (!length(last_sample)) return(0L)
+    nrow(x) - max(last_sample)
+  })
+  output$footer_hint <- renderUI({
+    count <- footer_candidate()
+    req(count > 0)
+    actionButton("use_footer_candidate", sprintf("末尾 %d 行缺少分组和测量值，点此填入并核对", count))
+  })
+  observeEvent(input$use_footer_candidate, {
+    count <- footer_candidate()
+    req(count > 0)
+    updateNumericInput(session, "row_footer", value = count)
+  })
+  output$row_footer_preview <- renderUI({
+    req(identical(input$quant_format, "rows"))
+    count <- input$row_footer
+    x <- raw_long()
+    req(length(count) == 1L, is.finite(count), count == floor(count),
+        count > 0, count < nrow(x))
+    excluded <- head(tail(x, count), 5)
+    lines <- apply(excluded, 1, function(row) {
+      paste(row[!is.na(row) & nzchar(trimws(row))], collapse = " · ")
+    })
+    tags$details(
+      tags$summary(sprintf("查看将排除的 %d 行（预览 %d 行）", count, length(lines))),
+      tags$ol(lapply(lines, tags$li))
+    )
+  })
   sample_rows <- reactive({
     x <- raw_long()
     id <- input$row_sample
     group <- input$row_condition
     markers <- input$row_markers
     req(id, group, markers)
-    fields <- c(id, group, markers)
+    extra <- input$row_metadata
+    fields <- c(id, group, markers, extra)
     validate(need(all(fields %in% names(x)) && !anyDuplicated(fields), "请为编号、分组和蛋白测量选择不同的列。"))
     footer <- req(input$row_footer)
     validate(need(is.finite(footer) && footer >= 0 && footer == floor(footer) && footer < nrow(x),
@@ -387,13 +475,34 @@ server <- function(input, output, session) {
       raw <- trimws(x[[marker]])
       value <- suppressWarnings(as.numeric(raw))
       validate(need(all(is.na(raw) | raw == "" | is.finite(value)), paste("测量列含非数值：", marker)))
-      data.frame(protein_id = marker, gene_name = sub(unit_suffix, "", marker), sample_id = ids,
+      result <- data.frame(protein_id = marker, gene_name = sub(unit_suffix, "", marker), sample_id = ids,
                  condition = groups, replicate = "未提供", intensity = value)
+      for (field in extra) result[[paste0("meta.", field)]] <- x[[field]]
+      result
     })
     do.call(rbind, rows)
   })
+  output$row_filter_ui <- renderUI({
+    fields <- req(input$row_metadata)
+    selectInput("filter_field", "按样本信息筛选", choices = c("全部" = "", fields))
+  })
+  output$row_filter_values_ui <- renderUI({
+    field <- req(input$filter_field)
+    req(field %in% input$row_metadata)
+    values <- sample_rows()[[paste0("meta.", field)]]
+    selectizeInput("filter_values", "保留的取值（留空显示全部）",
+                   sort(unique(values[!is.na(values)])), multiple = TRUE)
+  })
   long_data <- reactive({
-    if (identical(input$quant_format, "rows")) return(sample_rows())
+    if (identical(input$quant_format, "rows")) {
+      x <- sample_rows()
+      field <- input$filter_field
+      if (length(field) && field %in% input$row_metadata && length(input$filter_values)) {
+        x <- x[x[[paste0("meta.", field)]] %in% input$filter_values, , drop = FALSE]
+        validate(need(nrow(x) > 0, "当前筛选没有匹配的记录。"))
+      }
+      return(x)
+    }
     if (identical(input$quant_format, "long")) return(uploaded_long())
     validate(need(input$proteins, "请上传蛋白定量表。"))
     validate(need(input$samples, "请上传样本信息表。"))
@@ -503,8 +612,32 @@ server <- function(input, output, session) {
   output$export_actions <- renderUI({
     req(nrow(long_data()) > 0)
     tagList(downloadButton("export_long", "下载整理后的长表"),
-            downloadButton("export_qc", "下载样本质控表"))
+            downloadButton("export_qc", "下载样本质控表"),
+            if (identical(input$quant_format, "rows")) downloadButton("export_audit", "下载清洗记录"))
   })
+
+  output$export_audit <- downloadHandler(
+    filename = function() "import_record.csv",
+    content = function(path) {
+      req(identical(input$quant_format, "rows"))
+      x <- long_data()
+      full <- sample_rows()
+      field <- input$filter_field
+      filtering <- length(field) == 1 && field %in% input$row_metadata && length(input$filter_values) > 0
+      details <- list(source_file = input$long_file$name,
+                      worksheet = if (tolower(tools::file_ext(input$long_file$name)) %in% c("xls", "xlsx")) input$long_file_sheet,
+                      sample_column = input$row_sample, group_column = input$row_condition,
+                      marker_column = input$row_markers, metadata_column = input$row_metadata,
+                      group_labels_used = isTRUE(input$use_group_labels) && !is.null(group_key()),
+                      rows_after_blank_removal = nrow(raw_long()), excluded_footer_rows = input$row_footer,
+                      records_before_filter = nrow(full), filter_field = if (filtering) field,
+                      filter_value = if (filtering) input$filter_values,
+                      output_samples = length(unique(x$sample_id)), output_records = nrow(x),
+                      missing_intensities = sum(is.na(x$intensity)))
+      audit <- data.frame(item = rep(names(details), lengths(details)),
+                          value = as.character(unlist(details, use.names = FALSE)))
+      write.csv(audit, path, row.names = FALSE, fileEncoding = "UTF-8")
+    })
 
   output$export_long <- downloadHandler(
     filename = function() "protein_abundance_long.csv",
@@ -516,6 +649,12 @@ server <- function(input, output, session) {
     content = function(path) write.csv(sample_qc(), path, row.names = FALSE,
                                        fileEncoding = "UTF-8")
   )
+  output$import_summary <- renderText({
+    x <- long_data()
+    sprintf("样本 %d 个 · 分组 %d 个 · 测量记录 %d 条 · 缺失测量值 %d 个",
+            length(unique(x$sample_id)), length(unique(x$condition)),
+            nrow(x), sum(is.na(x$intensity)))
+  })
   output$sample_qc <- renderTable(sample_qc(), digits = 1)
 }
 
