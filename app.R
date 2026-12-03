@@ -68,7 +68,7 @@ ui <- fluidPage(
                  conditionalPanel("input.input_scale == 'raw'",
                    selectInput("plot_scale", "绘图尺度", c("取 log2 绘图" = "log", "按上传值绘图" = "asis"))),
                  textInput("measure", "纵轴指标名称（可选）", value = ""),
-                 plotOutput("abundance"), tableOutput("values")),
+                 uiOutput("gene_downloads"), plotOutput("abundance"), tableOutput("values")),
         tabPanel("火山图",
           radioButtons("diff_source", "火山图数据来源",
                        c("从当前丰度表计算" = "calculate", "上传差异结果表" = "upload")),
@@ -153,7 +153,24 @@ volcano_class <- function(fc, p) {
   status
 }
 
+download_name <- function(...) {
+  parts <- trimws(as.character(unlist(list(...))))
+  parts <- parts[!is.na(parts) & nzchar(parts)]
+  paste(substr(gsub('[[:cntrl:]<>:"/\\\\|?*]', "_", parts), 1, 32), collapse = "_")
+}
+
 server <- function(input, output, session) {
+  source_name <- function(label) {
+    upload <- switch(input$quant_format, wide = input$proteins, input$long_file)
+    paste0(download_name(tools::file_path_sans_ext(req(upload$name)), label), ".csv")
+  }
+  contrast_name <- function(label) {
+    pairs <- comparisons()
+    i <- as.integer(req(input$contrast))
+    req(i %in% seq_len(nrow(pairs)))
+    download_name(pairs$cell_line[i], pairs$condition_A[i], "对比",
+                  pairs$condition_B[i], input$metric, label)
+  }
   lapply(c("long_file", "proteins", "samples", "diff_file"), function(id) {
     sheet_id <- paste0(id, "_sheet")
     output[[paste0(sheet_id, "_ui")]] <- renderUI({
@@ -248,7 +265,7 @@ server <- function(input, output, session) {
   })
 
   output$export_diff <- downloadHandler(
-    filename = function() "protein_differential_results.csv",
+    filename = function() paste0(contrast_name("差异结果"), ".csv"),
     content = function(path) {
       result <- diff_data()
       metric <- req(input$metric)
@@ -326,9 +343,11 @@ server <- function(input, output, session) {
       list(type = "line", x0 = x, x1 = x, yref = "paper", y0 = 0, y1 = 1, line = guide))
     shapes[[3]] <- list(type = "line", xref = "paper", x0 = 0, x1 = 1,
                         y0 = -log10(volcano_p_cutoff), y1 = -log10(volcano_p_cutoff), line = guide)
-    plotly::layout(plot, shapes = shapes, showlegend = TRUE,
+    plot <- plotly::layout(plot, shapes = shapes, showlegend = TRUE,
                    xaxis = list(title = if (identical(input$diff_source, "calculate")) paste0("log2FC（正值表示 ", htmltools::htmlEscape(input$case_group), " 更高）") else "log2FC"),
                    yaxis = list(title = paste0("-log10(", input$metric, ")")))
+    plotly::config(plot, displayModeBar = TRUE,
+      toImageButtonOptions = list(format = "png", filename = contrast_name("火山图"), scale = 2))
   })
 
   sample_aliases <- list(
@@ -446,7 +465,7 @@ server <- function(input, output, session) {
     }
   })
   output$save_template <- downloadHandler(
-    filename = function() "sample_row_mapping.csv",
+    filename = function() source_name("字段映射"),
     content = function(path) {
       req(sample_rows())
       markers <- input$row_markers
@@ -698,13 +717,28 @@ server <- function(input, output, session) {
       selectInput("group", "选择蛋白组", choices = groups())
   })
 
-  values <- reactive({
+  query_rows <- reactive({
     ids <- groups()
     id <- if (length(ids) == 1L) ids[[1L]] else input$group
     req(length(id) == 1L, id %in% ids)
     x <- long_data()
-    x[x$protein_id %in% id, c("sample_id", "condition", "replicate", "intensity")]
+    x[x$protein_id %in% id, , drop = FALSE]
   })
+  values <- reactive(query_rows()[c("sample_id", "condition", "replicate", "intensity")])
+  output$gene_downloads <- renderUI({
+    req(nrow(query_rows()))
+    tagList(downloadButton("gene_csv", "下载查询明细 CSV"),
+            downloadButton("gene_png", "下载丰度图 PNG"))
+  })
+  query_filename <- function(ext) {
+    protein <- if (length(groups()) > 1L) req(input$group)
+    scope <- if (identical(input$quant_format, "long") && nzchar(cell_column())) input$cell_scope
+    label <- if (ext == "csv") "丰度明细" else "丰度图"
+    paste0(download_name(input$gene, protein, scope, label), ".", ext)
+  }
+  output$gene_csv <- downloadHandler(
+    filename = function() query_filename("csv"),
+    content = function(path) write.csv(query_rows(), path, row.names = FALSE, fileEncoding = "UTF-8"))
 
   output$values <- renderTable({
     x <- values()
@@ -737,15 +771,26 @@ server <- function(input, output, session) {
          excluded = sum(!keep))
   })
 
-  output$abundance <- renderPlot({
+  draw_abundance <- function() {
     display <- abundance_display()
     stripchart(split(display$y, display$condition), vertical = TRUE, xaxt = "n",
                method = "stack", pch = 19, col = "#237478", main = input$gene,
                xlab = "实验条件", ylab = display$axis)
     axis(1, at = seq_along(levels(display$condition)), labels = levels(display$condition))
-    mtext(sprintf("绘制 %d 条，跳过 %d 条；下表显示上传值。",
-                  length(display$y), display$excluded), side = 3, cex = 0.8)
-  })
+    caption <- sprintf("%d 个实验组，共 %d 条观测", nlevels(display$condition),
+                       length(display$y) + display$excluded)
+    if (display$excluded > 0L)
+      caption <- paste0(caption, sprintf("（其中 %d 条未绘制）", display$excluded))
+    mtext(caption, side = 3, cex = 0.8)
+  }
+  output$abundance <- renderPlot(draw_abundance())
+  output$gene_png <- downloadHandler(
+    filename = function() query_filename("png"),
+    content = function(path) {
+      png(path, width = 1800, height = 1100, res = 160)
+      on.exit(dev.off())
+      draw_abundance()
+    })
   sample_qc <- reactive({
     qc <- summarise_sample_qc(long_data())
     qc[order(-qc$zero_pct), , drop = FALSE]
@@ -759,7 +804,7 @@ server <- function(input, output, session) {
   })
 
   output$export_audit <- downloadHandler(
-    filename = function() "import_record.csv",
+    filename = function() source_name("清洗记录"),
     content = function(path) {
       req(identical(input$quant_format, "rows"))
       x <- long_data()
@@ -782,12 +827,12 @@ server <- function(input, output, session) {
     })
 
   output$export_long <- downloadHandler(
-    filename = function() "protein_abundance_long.csv",
+    filename = function() source_name("丰度长表"),
     content = function(path) write.csv(long_data(), path, row.names = FALSE,
                                        fileEncoding = "UTF-8")
   )
   output$export_qc <- downloadHandler(
-    filename = function() "sample_qc.csv",
+    filename = function() source_name("样本质控"),
     content = function(path) write.csv(sample_qc(), path, row.names = FALSE,
                                        fileEncoding = "UTF-8")
   )
