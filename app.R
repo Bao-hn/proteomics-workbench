@@ -1,5 +1,15 @@
 library(shiny)
 
+# Reserve headroom for parsing, reshaping and other processes.
+available_bytes <- tryCatch(ps::ps_system_memory()$avail, error = function(e) NA_real_)
+upload_mib <- if (length(available_bytes) == 1L && is.finite(available_bytes)) {
+  max(1, floor(available_bytes / (8 * 1024^2)))
+} else {
+  64
+}
+options(shiny.maxRequestSize = upload_mib * 1024^2)
+upload_hint <- sprintf("当前单文件上传上限为 %d MiB（启动时估算）。", upload_mib)
+
 read_upload <- function(upload, sheet = NULL) {
   extension <- tolower(tools::file_ext(upload$name))
   if (extension %in% c("xls", "xlsx")) {
@@ -18,7 +28,11 @@ read_upload <- function(upload, sheet = NULL) {
     stop("去除列名首尾空格后出现重名列。")
   }
   has_value <- function(column) !is.na(column) & nzchar(trimws(column))
-  populated <- Reduce(`|`, lapply(data, has_value), init = rep(FALSE, nrow(data)))
+  populated <- rep(FALSE, nrow(data))
+  for (column in data) {
+    populated <- populated | has_value(column)
+    if (all(populated)) break
+  }
   data[populated, , drop = FALSE]
 }
 
@@ -27,6 +41,7 @@ ui <- fluidPage(
   sidebarLayout(
     sidebarPanel(
       h3("上传实验数据"),
+      helpText(upload_hint),
       radioButtons("quant_format", "定量数据格式",
                    choices = c("宽表＋样本信息表" = "wide", "标准长表" = "long", "样本行宽表" = "rows")),
       conditionalPanel("input.quant_format == 'long' || input.quant_format == 'rows'",
@@ -35,7 +50,7 @@ ui <- fluidPage(
         conditionalPanel("input.quant_format == 'rows'",
           fileInput("template_file", "载入映射模板（sample_row_mapping.csv）", accept = ".csv"),
           textOutput("template_status")),
-        uiOutput("long_mapping_ui")),
+        uiOutput("long_mapping_ui"), uiOutput("cell_scope_ui")),
       conditionalPanel("input.quant_format == 'wide'",
       fileInput("proteins", "蛋白定量表（定量宽表 CSV / TSV / XLS / XLSX）", accept = c(".csv", ".tsv", ".xls", ".xlsx")),
       uiOutput("proteins_sheet_ui"),
@@ -55,10 +70,18 @@ ui <- fluidPage(
                  textInput("measure", "纵轴指标名称（可选）", value = ""),
                  plotOutput("abundance"), tableOutput("values")),
         tabPanel("火山图",
+          radioButtons("diff_source", "火山图数据来源",
+                       c("从当前丰度表计算" = "calculate", "上传差异结果表" = "upload")),
+          conditionalPanel("input.diff_source == 'calculate'",
+            uiOutput("pair_ui"),
+            selectInput("diff_scale", "丰度表中的数值尺度", c("请选择" = "", "原始强度" = "raw", "已取 log2" = "logged")),
+            helpText("适用于两组独立样本。每组至少两个有效样本。原始强度仅保留正值后取 log2，已取 log2 的有限值直接使用。每个蛋白做双侧 Welch t 检验，在当前比较内进行 BH 校正。")),
+          conditionalPanel("input.diff_source == 'upload'",
           fileInput("diff_file", "差异结果表（CSV / TSV / XLS / XLSX）", accept = c(".csv", ".tsv", ".xls", ".xlsx")),
+          helpText("请选择差异结果表。", upload_hint),
           uiOutput("diff_file_sheet_ui"),
           helpText("log2FC 的正值表示 condition_A 相对 condition_B 升高。"),
-          uiOutput("mapping_ui"), tableOutput("mapping_preview"),
+          uiOutput("mapping_ui"), tableOutput("mapping_preview")),
           uiOutput("volcano_controls"), textOutput("volcano_count"),
           plotly::plotlyOutput("volcano_plot"))
 
@@ -83,6 +106,53 @@ suggest_column <- function(columns, aliases) {
   hits <- columns[normalize(columns) %in% normalize(aliases)]
   if (length(hits) == 1L) hits else ""
 }
+compare_abundance <- function(data, group_a, group_b, scale) {
+  validate(need(group_a != group_b, "请选择两个不同的分组。"))
+  x <- data[data$condition %in% c(group_a, group_b), , drop = FALSE]
+  validate(need(all(c(group_a, group_b) %in% x$condition), "请重新选择当前数据中的分组。"))
+  keys <- x[c("protein_id", "sample_id")]
+  duplicate <- anyDuplicated(keys)
+  if (duplicate > 0L) {
+    repeated <- unique(keys[duplicated(keys), , drop = FALSE])
+    examples <- head(repeated, 3)
+    detail <- paste(examples$sample_id, examples$protein_id, sep = " / ", collapse = "；")
+    validate(need(FALSE, sprintf(
+      "当前两组有 %d 个重复的样本与蛋白编号组合，例如 %s。请核对左侧 sample_id 和 protein_id 对应的原表列。若为技术重复，请先按样本和蛋白汇总。",
+      nrow(repeated), detail)))
+  }
+  y <- x$intensity
+  if (scale == "raw") {
+    y[y <= 0 | !is.finite(y)] <- NA_real_
+    y <- log2(y)
+  }
+  indices <- split(seq_len(nrow(x)), x$protein_id, drop = TRUE)
+  stats <- vapply(indices, function(i) {
+    i <- i[is.finite(y[i])]
+    a <- y[i[x$condition[i] == group_a]]
+    b <- y[i[x$condition[i] == group_b]]
+    if (min(length(a), length(b)) < 2L) return(c(NA_real_, NA_real_, length(a), length(b)))
+    p <- tryCatch(t.test(a, b, paired = FALSE)$p.value, error = function(e) NA_real_)
+    c(mean(a) - mean(b), p, length(a), length(b))
+  }, numeric(4))
+  proteins <- names(indices)
+  data.frame(condition_A = group_a, condition_B = group_b, protein_id = proteins,
+             gene_name = x$gene_name[match(proteins, x$protein_id)],
+             n_A = stats[3, ], n_B = stats[4, ], log2FC = stats[1, ], p_value = stats[2, ],
+             padj = p.adjust(stats[2, ], method = "BH"), row.names = NULL)
+}
+
+volcano_fc_cutoff <- 1
+volcano_p_cutoff <- 0.05
+
+volcano_class <- function(fc, p) {
+  valid <- is.finite(fc) & is.finite(p) & p > 0 & p <= 1
+  status <- rep("未绘制", length(fc))
+  status[valid] <- "未达阈值"
+  status[valid & p < volcano_p_cutoff & fc >= volcano_fc_cutoff] <- "显著正向"
+  status[valid & p < volcano_p_cutoff & fc <= -volcano_fc_cutoff] <- "显著负向"
+  status
+}
+
 server <- function(input, output, session) {
   lapply(c("long_file", "proteins", "samples", "diff_file"), function(id) {
     sheet_id <- paste0(id, "_sheet")
@@ -96,7 +166,7 @@ server <- function(input, output, session) {
     })
   })
   raw_diff <- reactive({
-    validate(need(input$diff_file, "请上传差异结果表。"))
+    req(input$diff_file)
     x <- tryCatch(read_upload(input$diff_file, input$diff_file_sheet),
                   error = function(e) validate(need(FALSE, conditionMessage(e))))
     validate(need(!is.null(x), "无法读取 CSV / TSV / XLS / XLSX，请检查编码和分隔符。"))
@@ -144,7 +214,7 @@ server <- function(input, output, session) {
     x
   })
 
-  output$mapping_preview <- renderTable(head(mapped_diff(), 5), striped = TRUE)
+  output$mapping_preview <- renderTable({ req(input$diff_file); head(mapped_diff(), 5) }, striped = TRUE)
   confirmed <- reactiveVal(NULL)
   signature <- reactive(list(
     file = input$diff_file$datapath,
@@ -155,10 +225,41 @@ server <- function(input, output, session) {
     req(mapped_diff())
     confirmed(signature())
   }, ignoreInit = TRUE)
+  output$pair_ui <- renderUI({
+    req(identical(input$diff_source, "calculate"))
+    groups <- sort(unique(as.character(long_data()$condition)))
+    validate(need(length(groups) >= 2, "当前丰度表至少需要两个分组。"))
+    tagList(selectInput("case_group", "比较组 A", choices = groups, selected = character(0)),
+            selectInput("ref_group", "对照组 B", choices = groups, selected = groups[2]))
+  })
+
   diff_data <- reactive({
-    validate(need(identical(confirmed(), signature()), "请核对预览并确认列映射。"))
+    if (identical(input$diff_source, "calculate")) {
+      req(input$case_group, input$ref_group, input$diff_scale)
+      result <- compare_abundance(long_data(), input$case_group, input$ref_group, input$diff_scale)
+      if (identical(input$quant_format, "long") && nzchar(cell_column())) result$cell_line <- input$cell_scope
+      result$method <- "Welch two-sided; BH across tested proteins"
+      result$input_scale <- input$diff_scale
+      result$status <- ifelse(is.finite(result$p_value), "tested", "not testable")
+      return(result)
+    }
+    req(identical(confirmed(), signature()))
     mapped_diff()
   })
+
+  output$export_diff <- downloadHandler(
+    filename = function() "protein_differential_results.csv",
+    content = function(path) {
+      result <- diff_data()
+      metric <- req(input$metric)
+      req(metric %in% c("padj", "p_value"), metric %in% names(result))
+      result$volcano_metric <- metric
+      result$volcano_p_cutoff <- volcano_p_cutoff
+      result$volcano_abs_log2FC_cutoff <- volcano_fc_cutoff
+      result$volcano_class <- volcano_class(result$log2FC, result[[metric]])
+      write.csv(result, path, row.names = FALSE, fileEncoding = "UTF-8")
+    }
+  )
 
   comparisons <- reactive({
     x <- diff_data()
@@ -169,7 +270,9 @@ server <- function(input, output, session) {
     pairs <- comparisons()
     labels <- paste(pairs$condition_A, "vs", pairs$condition_B)
     if ("cell_line" %in% names(pairs)) labels <- paste(pairs$cell_line, labels, sep = " / ")
-    tagList(selectInput("contrast", "比较组", setNames(seq_len(nrow(pairs)), labels)),
+    tagList(if (identical(input$diff_source, "calculate"))
+              downloadButton("export_diff", "下载当前比较的完整结果 CSV"),
+            selectInput("contrast", "比较组", setNames(seq_len(nrow(pairs)), labels)),
             selectInput("metric", "显著性指标", intersect(c("padj", "p_value"), names(diff_data()))))
   })
 
@@ -184,28 +287,47 @@ server <- function(input, output, session) {
     x <- x[keep, , drop = FALSE]
     fc <- suppressWarnings(as.numeric(x$log2FC))
     p <- suppressWarnings(as.numeric(x[[metric]]))
-    valid <- is.finite(fc) & is.finite(p) & p > 0 & p <= 1
+    status <- volcano_class(fc, p)
+    valid <- status != "未绘制"
     label <- htmltools::htmlEscape(x$protein_id)
     if ("gene_name" %in% names(x))
       label <- paste(label, htmltools::htmlEscape(x$gene_name), sep = "<br>")
-    points <- data.frame(fc, y = -log10(ifelse(valid, p, NA_real_)),
+    points <- data.frame(fc, status, y = -log10(ifelse(valid, p, NA_real_)),
                          tip = paste0(label, "<br>log2FC: ", fc, "<br>", metric, ": ", p))
     list(points = points[valid, , drop = FALSE], excluded = sum(!valid))
   })
 
   output$volcano_count <- renderText({
+    if (identical(input$diff_source, "calculate"))
+      tryCatch(diff_data(), validation = function(e) req(FALSE))
     v <- volcano_data()
-    sprintf("绘制 %d 条，因 log2FC 无效或显著性值不在 (0, 1] 内跳过 %d 条。",
-            nrow(v$points), v$excluded)
+    sprintf("绘制 %d 条：显著正向 %d 条，显著负向 %d 条，未达阈值 %d 条。因数值无效跳过 %d 条。",
+            nrow(v$points), sum(v$points$status == "显著正向"),
+            sum(v$points$status == "显著负向"), sum(v$points$status == "未达阈值"), v$excluded)
   })
 
   output$volcano_plot <- plotly::renderPlotly({
+    if (identical(input$diff_source, "calculate"))
+      tryCatch(diff_data(), validation = function(e) req(FALSE))
     pts <- volcano_data()$points
     validate(need(nrow(pts) > 0L, "该比较没有可绘制的记录。"))
-    plotly::layout(plotly::plot_ly(pts, x = ~fc, y = ~y, text = ~tip,
-                   hoverinfo = "text", type = "scatter", mode = "markers",
-                   marker = list(color = "#237478", opacity = 0.7)),
-                   xaxis = list(title = "log2FC (A / B)"),
+    palette <- c("未达阈值" = "#969ca3", "显著负向" = "#2972ad", "显著正向" = "#c54839")
+    plot <- plotly::plot_ly()
+    for (label in names(palette)) {
+      subset <- pts[pts$status == label, , drop = FALSE]
+      if (nrow(subset)) {
+        plot <- plotly::add_markers(plot, data = subset, x = ~fc, y = ~y, text = ~tip,
+                    name = label, hoverinfo = "text",
+                    marker = list(color = palette[[label]], size = 6, opacity = 0.7))
+      }
+    }
+    guide <- list(color = "#59636c", width = 1, dash = "dash")
+    shapes <- lapply(c(-volcano_fc_cutoff, volcano_fc_cutoff), function(x)
+      list(type = "line", x0 = x, x1 = x, yref = "paper", y0 = 0, y1 = 1, line = guide))
+    shapes[[3]] <- list(type = "line", xref = "paper", x0 = 0, x1 = 1,
+                        y0 = -log10(volcano_p_cutoff), y1 = -log10(volcano_p_cutoff), line = guide)
+    plotly::layout(plot, shapes = shapes, showlegend = TRUE,
+                   xaxis = list(title = if (identical(input$diff_source, "calculate")) paste0("log2FC（正值表示 ", htmltools::htmlEscape(input$case_group), " 更高）") else "log2FC"),
                    yaxis = list(title = paste0("-log10(", input$metric, ")")))
   })
 
@@ -334,6 +456,21 @@ server <- function(input, output, session) {
                       column = c(input$row_sample, input$row_condition, markers, extra))
       write.csv(t, path, row.names = FALSE, fileEncoding = "UTF-8")
     })
+  long_aliases$sample_id <- c(long_aliases$sample_id, "sample_name")
+  long_aliases$gene_name <- c(long_aliases$gene_name, "Genes")
+  long_aliases$intensity <- c(long_aliases$intensity, "abundance_ppm")
+  long_aliases$protein_id <- c(long_aliases$protein_id, "Protein.Group")
+
+  cell_column <- reactive({
+    suggest_column(names(raw_long()), c("cell_line", "细胞系"))
+  })
+  output$cell_scope_ui <- renderUI({
+    req(identical(input$quant_format, "long"), nzchar(cell_column()))
+    cells <- sort(unique(trimws(raw_long()[[cell_column()]])))
+    cells <- cells[!is.na(cells) & nzchar(cells)]
+    selectInput("cell_scope", "分析细胞系", cells)
+  })
+
   output$long_mapping_ui <- renderUI({
     cols <- names(raw_long())
     if (identical(input$quant_format, "rows")) {
@@ -364,12 +501,17 @@ server <- function(input, output, session) {
     tagList(h4("长表列名映射"),
       lapply(names(long_aliases), function(f) {
         selectInput(paste0("long_col_", f), f, c("请选择" = "", cols),
-                    selected = suggest_column(cols, long_aliases[[f]]), selectize = FALSE)
+                    selected = if (f == "protein_id" && "Protein.Group" %in% cols) "Protein.Group" else suggest_column(cols, long_aliases[[f]]), selectize = FALSE)
       }))
   })
 
   uploaded_long <- reactive({
     raw <- raw_long()
+    if (nzchar(cell_column())) {
+      cells <- trimws(raw[[cell_column()]])
+      req(input$cell_scope, input$cell_scope %in% cells)
+      raw <- raw[!is.na(cells) & cells == input$cell_scope, , drop = FALSE]
+    }
     mapping <- vapply(names(long_aliases), function(f) {
       col <- input[[paste0("long_col_", f)]]
       if (is.null(col)) "" else col
