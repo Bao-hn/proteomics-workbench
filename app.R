@@ -3,7 +3,12 @@ library(shiny)
 # Reserve headroom for parsing, reshaping and other processes.
 available_bytes <- tryCatch(ps::ps_system_memory()$avail, error = function(e) NA_real_)
 upload_mib <- if (length(available_bytes) == 1L && is.finite(available_bytes)) {
-  max(1, floor(available_bytes / (8 * 1024^2)))
+  available_mib <- available_bytes / 1024^2
+  # Keep the conservative limit under memory pressure. Above 512 MiB,
+  # allocate up to one fifth while preserving at least 448 MiB of headroom.
+  conservative <- available_mib / 8
+  expanded <- min(available_mib / 5, available_mib - 448)
+  max(1, floor(max(conservative, expanded)))
 } else {
   64
 }
@@ -37,6 +42,18 @@ read_upload <- function(upload, sheet = NULL) {
 }
 
 ui <- fluidPage(
+  tags$script(HTML(sprintf("
+    document.addEventListener('change', function(event) {
+      const input = event.target;
+      if (input.type !== 'file' || !input.files.length) return;
+      const file = input.files[0];
+      const limit = %d;
+      if (file.size <= limit * 1048576) return;
+      event.stopImmediatePropagation();
+      input.value = '';
+      window.alert(file.name + '（' + file.size.toLocaleString() + ' 字节）超过本次上限 '
+        + limit + ' MiB。请选择较小的文件。本次选择未载入。');
+    }, true);", upload_mib))),
   titlePanel("蛋白质组数据工作台"),
   sidebarLayout(
     sidebarPanel(
@@ -75,6 +92,8 @@ ui <- fluidPage(
           conditionalPanel("input.diff_source == 'calculate'",
             uiOutput("pair_ui"),
             selectInput("diff_scale", "丰度表中的数值尺度", c("请选择" = "", "原始强度" = "raw", "已取 log2" = "logged")),
+            conditionalPanel("!input.diff_scale",
+              helpText("请选择原始强度或已取 log2，平台将按所选尺度计算火山图。")),
             helpText("适用于两组独立样本。每组至少两个有效样本。原始强度仅保留正值后取 log2，已取 log2 的有限值直接使用。每个蛋白做双侧 Welch t 检验，在当前比较内进行 BH 校正。")),
           conditionalPanel("input.diff_source == 'upload'",
           fileInput("diff_file", "差异结果表（CSV / TSV / XLS / XLSX）", accept = c(".csv", ".tsv", ".xls", ".xlsx")),

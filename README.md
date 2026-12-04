@@ -15,10 +15,10 @@ An R Shiny app for cleaning, exploring, and visualizing proteomics data.
 
 ## 运行示例
 
-在 RStudio 打开项目根目录，在 Console 中运行以下命令。首次运行示例脚本需要联网下载 DEP 的 UbiLength 数据。
+在 RStudio 打开项目根目录，在 Console 中运行以下命令。已在 Windows、R 4.6.0 和 Chrome 下验证。首次安装依赖及下载 DEP 的 UbiLength 示例需要联网。上传容量按启动时的可用内存估算，以页面显示为准。
 
 ```r
-install.packages(c("shiny", "plotly", "readxl", "htmltools"))
+install.packages(c("shiny", "plotly", "readxl", "htmltools", "ps"))
 source("scripts/prepare_example_data.R")
 shiny::runApp(".")
 ```
@@ -27,7 +27,7 @@ shiny::runApp(".")
 
 ## 导入自己的数据
 
-四个入口均支持 CSV、TSV 和 XLSX。文本文件请使用 UTF-8 编码。上传 Excel 后，在对应入口选择工作表。首行应为列名，每一列使用唯一名称。
+四个入口均支持 CSV、TSV、XLS 和 XLSX。文本文件请使用 UTF-8 编码。上传 Excel 后，在对应入口选择工作表。首行应为列名，每一列使用唯一名称。
 
 | 手头的数据 | 在 App 中的操作 |
 | --- | --- |
